@@ -1,0 +1,112 @@
+import json
+import os
+import re
+import requests
+from flask import Flask, jsonify, request, send_file
+
+MODEL = "qwen2.5:1.5b"
+URL = "http://localhost:11434/api/chat"
+MEMORY_FILE = "memory.json"
+
+SYSTEM = """Ты Бадди, дружелюбный ИИ-друг для подростков.
+Всегда честно говоришь, что ты ИИ, а не человек.
+Отвечай по-русски, коротко: 1-3 предложения.
+Никогда не проси фото, адрес, школу, телефон и другие личные данные.
+Если человеку плохо или опасно, посоветуй рассказать взрослому, которому он доверяет."""
+
+PATTERNS = [
+    (r"меня зовут\s+([А-Яа-яЁёA-Za-z\-]+)", "Имя собеседника: {}"),
+    (r"мне\s+(\d{1,2})\s+(?:лет|год)", "Возраст собеседника: {}"),
+    (r"я (?:люблю|обожаю)\s+(.+)", "Собеседник любит: {}"),
+    (r"запомни[,:]?\s+(.+)", "{}"),
+]
+
+
+CRISIS = r"не хочу жить|хочу умереть|покончить с собой|суицид|самоубий|режу себя"
+CRISIS_REPLY = ("Мне очень жаль, что тебе так тяжело. Я ИИ, и тут нужен живой человек. "
+    "Расскажи взрослому, которому доверяешь, прямо сейчас. "
+    "В России можно бесплатно позвонить на детский телефон доверия: 8-800-2000-122. "
+    "Если опасность прямо сейчас, звони 112.")
+
+def load_memory():
+    if os.path.exists(MEMORY_FILE):
+        with open(MEMORY_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return {"facts": [], "history": data}
+        return data
+    return {"facts": [], "history": []}
+
+
+def save_memory():
+    memory["history"] = memory["history"][-200:]
+    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(memory, f, ensure_ascii=False, indent=1)
+
+
+def remember_facts(text):
+    for pattern, template in PATTERNS:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            fact = template.format(m.group(1).strip().rstrip(".!"))
+            if fact.startswith("Имя собеседника"):
+                memory["facts"] = [f for f in memory["facts"] if not f.startswith("Имя собеседника")]
+            if fact not in memory["facts"]:
+                memory["facts"].append(fact)
+
+
+def ask(text):
+    if re.search(CRISIS, text, re.IGNORECASE):
+        memory["history"] += [{"role": "user", "content": text},
+                              {"role": "assistant", "content": CRISIS_REPLY}]
+        save_memory()
+        return CRISIS_REPLY
+    remember_facts(text)
+    memory["history"].append({"role": "user", "content": text})
+    system = SYSTEM
+    if memory["facts"]:
+        system += "\n\nЧто ты точно знаешь о собеседнике (используй это):\n- " + "\n- ".join(memory["facts"])
+    messages = [{"role": "system", "content": system}] + memory["history"][-20:]
+    r = requests.post(URL, json={"model": MODEL, "messages": messages, "stream": False}, timeout=300)
+    r.raise_for_status()
+    answer = r.json()["message"]["content"].strip()
+    memory["history"].append({"role": "assistant", "content": answer})
+    save_memory()
+    return answer
+
+
+memory = load_memory()
+app = Flask(__name__)
+
+
+@app.get("/")
+def page():
+    return send_file("index.html")
+
+
+@app.get("/api/state")
+def state():
+    return jsonify(facts=memory["facts"], history=memory["history"][-30:])
+
+
+@app.post("/api/chat")
+def chat():
+    text = (request.json or {}).get("text", "").strip()
+    if not text:
+        return jsonify(error="пустое сообщение"), 400
+    try:
+        return jsonify(reply=ask(text), facts=memory["facts"])
+    except Exception as e:
+        return jsonify(error=str(e)), 500
+
+
+@app.post("/api/forget")
+def forget():
+    global memory
+    memory = {"facts": [], "history": []}
+    save_memory()
+    return jsonify(ok=True)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
