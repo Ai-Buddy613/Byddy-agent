@@ -4,8 +4,9 @@ import re
 import requests
 from flask import Flask, jsonify, request, send_file
 
-MODEL = "qwen2.5:1.5b"
-URL = "http://localhost:11434/api/chat"
+MODEL = "openai/gpt-oss-120b"
+URL = "https://api.groq.com/openai/v1/chat/completions"
+API_KEY = os.environ.get("GROQ_API_KEY", "")
 MEMORY_FILE = "memory.json"
 
 SYSTEM = """Ты Бадди, дружелюбный ИИ-друг для подростков.
@@ -22,11 +23,11 @@ PATTERNS = [
 ]
 
 
-CRISIS = r"не хочу жить|хочу умереть|покончить с собой|суицид|самоубий|режу себя"
+CRISIS = r"не хочу жить|хочу умереть|покончить с собой|суицид|самоубий|режу себя"        
 CRISIS_REPLY = ("Мне очень жаль, что тебе так тяжело. Я ИИ, и тут нужен живой человек. "
     "Расскажи взрослому, которому доверяешь, прямо сейчас. "
-    "В России можно бесплатно позвонить на детский телефон доверия: 8-800-2000-122. "
-    "Если опасность прямо сейчас, звони 112.")
+    "В ОАЭ можно бесплатно позвонить на детскую линию: 116111. "
+    "Если опасность прямо сейчас, звони 999.")
 
 def load_memory():
     if os.path.exists(MEMORY_FILE):
@@ -67,9 +68,12 @@ def ask(text):
     if memory["facts"]:
         system += "\n\nЧто ты точно знаешь о собеседнике (используй это):\n- " + "\n- ".join(memory["facts"])
     messages = [{"role": "system", "content": system}] + memory["history"][-20:]
-    r = requests.post(URL, json={"model": MODEL, "messages": messages, "stream": False}, timeout=300)
-    r.raise_for_status()
-    answer = r.json()["message"]["content"].strip()
+    r = requests.post(URL, headers={"Authorization": "Bearer " + API_KEY},
+                      json={"model": MODEL, "messages": messages}, timeout=60)
+    if not r.ok:
+        memory["history"].pop()
+        raise Exception(r.text[:300])
+    answer = r.json()["choices"][0]["message"]["content"].strip()
     memory["history"].append({"role": "assistant", "content": answer})
     save_memory()
     return answer
