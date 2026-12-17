@@ -1,8 +1,9 @@
 import json
 import os
 import re
-import requests
-from flask import Flask, jsonify, request, send_file
+import requests 
+import uuid
+from flask import Flask, g, jsonify, request, send_file
 
 MODEL = "openai/gpt-oss-120b"
 URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -41,9 +42,6 @@ def load_memory():
 
 def save_memory():
     memory["history"] = memory["history"][-200:]
-    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(memory, f, ensure_ascii=False, indent=1)
-
 
 def remember_facts(text):
     for pattern, template in PATTERNS:
@@ -81,6 +79,24 @@ def ask(text):
 
 memory = load_memory()
 app = Flask(__name__)
+MEMORIES = {}
+
+
+@app.before_request
+def pick_memory():
+    global memory
+    g.vid = request.cookies.get("vid") or uuid.uuid4().hex
+    if len(MEMORIES) > 300:
+        MEMORIES.clear()
+    memory = MEMORIES.setdefault(g.vid, {"facts": [], "history": []})
+
+
+@app.after_request
+def set_cookie(resp):
+    if not request.cookies.get("vid"):
+        resp.set_cookie("vid", g.vid, max_age=31536000, httponly=True, secure=request.is_secure, samesite="Lax")
+    return resp
+
 
 
 @app.get("/")
@@ -107,8 +123,8 @@ def chat():
 @app.post("/api/forget")
 def forget():
     global memory
-    memory = {"facts": [], "history": []}
-    save_memory()
+    memory["facts"].clear()
+    memory["history"].clear()
     return jsonify(ok=True)
 
 
