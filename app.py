@@ -4,7 +4,8 @@ import re
 import requests 
 import uuid
 from flask import Flask, g, jsonify, request, send_file
-
+import time
+from collections import defaultdict, deque
 MODEL = "openai/gpt-oss-120b"
 URL = "https://api.groq.com/openai/v1/chat/completions"
 API_KEY = os.environ.get("GROQ_API_KEY", "")
@@ -126,6 +127,61 @@ def forget():
     memory["facts"].clear()
     memory["history"].clear()
     return jsonify(ok=True)
+
+RATE = defaultdict(deque)
+DAILY = {"day": "", "n": 0}
+
+
+def over_limit():
+    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "?").split(",")[0].strip()
+    now = time.time()
+    q = RATE[ip]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= 20:
+        return True
+    q.append(now)
+    today = time.strftime("%Y-%m-%d")
+    if DAILY["day"] != today:
+        DAILY["day"], DAILY["n"] = today, 0
+    DAILY["n"] += 1
+    return DAILY["n"] > 1500
+
+
+def extract_json(text):
+    text = re.sub(r"```(?:json)?", "", text).strip()
+    for op, cl in (("{", "}"), ("[", "]")):
+        a, b = text.find(op), text.rfind(cl)
+        if a != -1 and b > a:
+            try:
+                return json.loads(text[a:b + 1])
+            except ValueError:
+                pass
+    return None
+
+
+@app.post("/api/sample")
+def sample():
+    prompt = str((request.json or {}).get("prompt", ""))[:40000]
+    if not prompt.strip():
+        return jsonify(error="empty"), 400
+    if over_limit():
+        return jsonify(error="rate", code="rate_limited"), 429
+    try:
+        r = requests.post(URL, headers={"Authorization": "Bearer " + API_KEY},
+                          json={"model": MODEL, "reasoning_effort": "low", "temperature": 0.7,
+                                "max_tokens": 3000,
+                                "messages": [{"role": "system", "content": "Follow the instructions exactly. Reply with valid JSON only, no extra text."},
+                                             {"role": "user", "content": prompt}]},
+                          timeout=60)
+        if not r.ok:
+            return jsonify(error="upstream", code="upstream"), 502
+        data = extract_json(r.json()["choices"][0]["message"]["content"] or "")
+        if data is None:
+            return jsonify(error="bad json", code="bad_json"), 502
+        return jsonify(result=data)
+    except Exception:
+        return jsonify(error="server", code="server"), 500
 
 
 if __name__ == "__main__":
