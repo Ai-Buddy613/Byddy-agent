@@ -183,6 +183,97 @@ def sample():
     except Exception:
         return jsonify(error="server", code="server"), 500
 
+SHARED = {"profiles": 600, "posts": 300, "memes": 200, "stories": 200}
+STORE = {k: {} for k in SHARED}
+OWNERS = {}
+VER = {k: 1 for k in SHARED}
+DBRATE = defaultdict(deque)
+OWN_TTL = 43200
+OWNED_COLS = {"profiles", "stories"}
+MAX_DOC = 30000
+SKIP_KEYS = {"acc", "id", "uid", "img", "avatar", "frame", "ts", "by", "nickl", "k"}
+BAD = re.compile(r"(https?://|www\.|\b[a-z0-9-]+\.(?:com|net|org|ru|ae|me|io|gg|tv|co|app)\b|@\w{3,}|\+?\d[\d\s().-]{7,}\d)", re.I)
 
+
+def dirty(v, key=""):
+    if key in SKIP_KEYS:
+        return False
+    if isinstance(v, str):
+        return not v.startswith(("data:", "/_blob/")) and bool(BAD.search(v))
+    if isinstance(v, dict):
+        return any(dirty(x, k) for k, x in v.items())
+    if isinstance(v, list):
+        return any(dirty(x, key) for x in v)
+    return False
+
+
+def db_over_limit():
+    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "?").split(",")[0].strip()
+    now = time.time()
+    q = DBRATE[ip]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= 60:
+        return True
+    q.append(now)
+    return False
+
+
+def can_write(name, did, u):
+    cur = OWNERS.get((name, did))
+    return cur is None or cur[0] == u or time.time() - cur[1] > OWN_TTL
+
+
+@app.get("/api/col/<name>")
+def col_list(name):
+    if name not in SHARED:
+        return jsonify(error="no"), 404
+    if request.args.get("v") == str(VER[name]):
+        return jsonify(same=True, v=VER[name])
+    return jsonify(docs=STORE[name], v=VER[name])
+
+
+@app.put("/api/col/<name>/<did>")
+def col_put(name, did):
+    if name not in SHARED or len(did) > 80:
+        return jsonify(error="no"), 404
+    u = (request.headers.get("X-Uid") or "")[:64]
+    body = request.get_json(silent=True) or {}
+    data = body.get("data")
+    if not u or not isinstance(data, dict):
+        return jsonify(error="bad"), 400
+    if db_over_limit():
+        return jsonify(error="rate", code="rate_limited"), 429
+    if len(json.dumps(data)) > MAX_DOC:
+        return jsonify(error="big", code="too_big"), 413
+    if dirty(data):
+        return jsonify(error="contact", code="contact_info"), 422
+    if name in OWNED_COLS and not can_write(name, did, u):
+        return jsonify(error="owner", code="forbidden"), 403
+    cur = STORE[name].get(did)
+    if body.get("merge") and cur:
+        data = {**cur, **data}
+    if cur is None and len(STORE[name]) >= SHARED[name]:
+        old = min(STORE[name], key=lambda k: STORE[name][k].get("ts", 0))
+        STORE[name].pop(old, None)
+        OWNERS.pop((name, old), None)
+    STORE[name][did] = data
+    if name in OWNED_COLS or (name, did) not in OWNERS:
+        OWNERS[(name, did)] = (u, time.time())
+    VER[name] += 1
+    return jsonify(ok=True, v=VER[name])
+
+
+@app.delete("/api/col/<name>/<did>")
+def col_del(name, did):
+    if name not in SHARED:
+        return jsonify(error="no"), 404
+    u = (request.headers.get("X-Uid") or "")[:64]
+    if not can_write(name, did, u):
+        return jsonify(error="owner", code="forbidden"), 403
+    STORE[name].pop(did, None)
+    OWNERS.pop((name, did), None)
+    VER[name] += 1
+    return jsonify(ok=True)
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
